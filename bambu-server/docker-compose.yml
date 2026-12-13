@@ -10,3 +10,24 @@ services:
       - .:/bambu-server:ro
     ports:
       - "5123:5123"
+    # Only matters if signer_url is set in configs/bambu_config.json. The server
+    # doesn't need the signer to start, and tolerates it still warming up.
+    depends_on:
+      - bambu-signer
+
+  bambu-signer:
+    build: https://github.com/Aptimex/bambu-signer.git
+    image: bambu-signer
+    container_name: bambu-signer-qrs
+    # Not published to the host by default; uncomment to use it from outside Docker.
+    #ports:
+    #  - "${SIGNER_BIND:-127.0.0.1}:4253:4253"   # TCP line protocol
+    #  - "${SIGNER_BIND:-127.0.0.1}:8253:8253"   # REST interface
+    # The plugin's anti-debug needs ptrace + the seccomp-unotify syscall, which
+    # Docker's default seccomp/apparmor profiles block.
+    security_opt:
+      - seccomp=unconfined
+      - apparmor=unconfined
+    cap_add:
+      - SYS_PTRACE
+    restart: unless-stopped

@@ -35,7 +35,8 @@ If you want to add comments to the config that the parser will ignore, use a key
 | `printers` | yes | — | List of printer entries. Detailed in the next section. |
 | `auth_user` / `auth_pass` | yes | `""` | Credentials required to interact with this server's interface. |
 | `inactivity_timeout` | no | `300` | Seconds of inactivity before the server drops its printer connection. `0` disables it. |
-| `key_pem_file`<br>`cert_chain_pem_file`<br>`crl_pem_file` | no | — | Signing credentials, as paths relative to `bambu-server/`. See the `Command signing` section of the main README |
+| `cert_chain_pem_file`<br>`crl_pem_file` | no | — | Signing certificate chain and CRL, as paths relative to `bambu-server/`. See the `Command signing` section of the main README. |
+| `key_pem_file` *or* `signer_url` | no | — | Where signatures come from: a private key file (path relative to `bambu-server/`), or the URL of a [bambu-signer](https://github.com/Aptimex/bambu-signer) service's `/sign` endpoint. Set one, not both. |
 
 ## Per-printer settings
 

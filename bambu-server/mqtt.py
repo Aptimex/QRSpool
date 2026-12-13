@@ -19,6 +19,7 @@ from typing import Optional
 
 from bambu_mqtt_comms import BambuMQTTClient, PrinterConfig
 from bambu_mqtt_comms import BambuMQTTError
+from bambu_mqtt_comms.client import SignerProtocol
 from bambu_mqtt_generator import (
     ExternalSpool,
     MQTTSigner,
@@ -32,7 +33,8 @@ from bambu_mqtt_generator import (
     parse_response,
 )
 
-from configs.config_loader import KEY_PEM_FILE, CERT_CHAIN_PEM_FILE, CRL_PEM_FILE
+from configs.config_loader import KEY_PEM_FILE, SIGNER_URL, CERT_CHAIN_PEM_FILE, CRL_PEM_FILE
+from remote_signer import RemoteSigner, RemoteSignerError
 from bambu import (
     getKnownFilaments,
     getTypeAbbreviations,
@@ -73,8 +75,8 @@ def makeError(msg: str):
 
 # ── Signing credentials ────────────────────────────────────────────────────────
 
-def _build_signer() -> Optional[MQTTSigner]:
-    """Build the shared signer from the configured PEM paths, if any.
+def _build_signer() -> Optional[SignerProtocol]:
+    """Build the shared signer from the configured signing settings, if any.
 
     Returning None is the normal outcome: signing credentials are non-trivial
     to obtain and most setups never configure them. Printers in LAN + Developer
@@ -83,23 +85,36 @@ def _build_signer() -> Optional[MQTTSigner]:
     printer that turns out to require signing explains itself when a write is
     attempted.
 
-    When the paths are given it is all-or-nothing: the chain and CRL are what
-    the app_cert_install bootstrap registers, and without that registration the
-    printer rejects signed commands too. The leaf certificate is the first
-    block of the chain, so it isn't configured separately.
+    Signatures come from one of two sources: a local private key
+    (key_pem_file), or a bambu-signer service (signer_url) that signs with the
+    key embedded in Bambu Studio's networking plugin. Either way the chain and
+    CRL are needed locally, because they're what the app_cert_install bootstrap
+    registers, and without that registration the printer rejects signed
+    commands too. The leaf certificate is the first block of the chain, so it
+    isn't configured separately.
     """
     configured = [
         ("key_pem_file", KEY_PEM_FILE),
+        ("signer_url", SIGNER_URL),
         ("cert_chain_pem_file", CERT_CHAIN_PEM_FILE),
         ("crl_pem_file", CRL_PEM_FILE),
     ]
-    if not any(path for _, path in configured):
+    if not any(value for _, value in configured):
         return None
 
-    missing = [name for name, path in configured if not path]
+    if KEY_PEM_FILE and SIGNER_URL:
+        raise RuntimeError(
+            "Signing is configured with both key_pem_file and signer_url; "
+            "use only one of them."
+        )
+    missing = [name for name in ("cert_chain_pem_file", "crl_pem_file")
+               if not dict(configured)[name]]
+    if not (KEY_PEM_FILE or SIGNER_URL):
+        missing.insert(0, "key_pem_file or signer_url")
     if missing:
         raise RuntimeError(
-            f"Signing requires all three cert file fields; missing: {missing}"
+            "Signing requires cert_chain_pem_file, crl_pem_file, and either "
+            f"key_pem_file or signer_url; missing: {missing}"
         )
 
     # Deliberately fatal: these were configured on purpose, so a path that
@@ -107,14 +122,25 @@ def _build_signer() -> Optional[MQTTSigner]:
     # surprise on the first write. The message names the file so it is fixable.
     try:
         chain_pem = load_pem(CERT_CHAIN_PEM_FILE)
-        key_pem = load_pem(KEY_PEM_FILE)
         crl_pem = load_pem(CRL_PEM_FILE)
+        key_pem = load_pem(KEY_PEM_FILE) if KEY_PEM_FILE else None
     except OSError as e:
         raise RuntimeError(
             f"Could not read a configured signing file: {e}. Paths are relative "
-            "to bambu-server/. Remove the three *_pem_file fields to run "
-            "without signing."
+            "to bambu-server/. Remove the signing fields to run without signing."
         ) from e
+
+    if SIGNER_URL:
+        signer = RemoteSigner(SIGNER_URL, cert_chain_pem=chain_pem, crl_pem=crl_pem)
+        # Not fatal: the signer is only needed for the first signed write, and
+        # in Docker it may still be warming up while this server starts.
+        problem = signer.check_health()
+        if problem:
+            print(f"[mqtt] Warning: bambu-signer at {SIGNER_URL} is not ready "
+                  f"yet ({problem}). Signed commands will fail until it is.")
+        else:
+            print(f"[mqtt] Using bambu-signer at {SIGNER_URL} for command signing")
+        return signer
 
     return MQTTSigner(
         cert_pem=extract_leaf_cert(chain_pem),
@@ -195,7 +221,7 @@ class _PrinterSession:
         if signing.required:
             print(f"[mqtt] {self.name}: printer requires signed commands "
                   f"(detected by {signing.detected_by or 'probe'})")
-        message = self.client.signing_status_message()
+        message = _signing_message(self.client)
         if message:
             print(f"[mqtt] {self.name}: {message}")
 
@@ -346,11 +372,27 @@ def _gcode_state() -> dict:
     return {"state": (status or {}).get("gcode_state", "UNKNOWN")}
 
 
+# Added to the library's message when a printer needs signing and nothing is
+# configured; the library deliberately doesn't know how this app is configured.
+SIGNING_CONFIG_HINT = (
+    "To sign commands, set cert_chain_pem_file and crl_pem_file, plus either "
+    "signer_url or key_pem_file, in configs/bambu_config.json."
+)
+
+
+def _signing_message(client: BambuMQTTClient) -> Optional[str]:
+    """The library's signing status message, plus this app's config hint."""
+    message = client.signing_status_message()
+    if message and client.signing.required and not client.signing.credentials_available:
+        message = f"{message} {SIGNING_CONFIG_HINT}"
+    return message
+
+
 def signingWarning() -> Optional[str]:
     """Report discrepencies between signing requirements and capabilities."""
     if _current is None or _current.client is None:
         return None
-    return _current.client.signing_status_message()
+    return _signing_message(_current.client)
 
 
 def getPrinterStatus():
@@ -507,6 +549,8 @@ def setFilament(amsID, trayID, colorHex, brand, fType, minTemp=0, maxTemp=0, col
         # rejects an unsigned command it registers the certificate and retries
         # once by itself. Nothing here has to know which case applies.
         response = _current.client.send_command(payload, timeout=COMMAND_TIMEOUT)
+    except RemoteSignerError as e:
+        return False, str(e)
     except BambuMQTTError:
         return False, f"No response from printer within {COMMAND_TIMEOUT:.0f}s; the change may or may not have been applied"
 
@@ -515,7 +559,7 @@ def setFilament(amsID, trayID, colorHex, brand, fType, minTemp=0, maxTemp=0, col
         # A signature rejection that survived the retry means the user has
         # something to fix, so say what rather than quoting the error code.
         if is_signature_required(result["err_code"]):
-            return False, (_current.client.signing_status_message()
+            return False, (_signing_message(_current.client)
                            or "Printer requires signed commands.")
         detail = result["description"] or f"err_code={result['err_code']}"
         return False, f"Printer rejected command: {detail}"
