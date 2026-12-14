@@ -33,7 +33,7 @@ from bambu_mqtt_generator import (
     parse_response,
 )
 
-from configs.config_loader import KEY_PEM_FILE, SIGNER_URL, CERT_CHAIN_PEM_FILE, CRL_PEM_FILE
+from configs.config_loader import KEY_PEM_FILE, SIGNER_SERVICE, CERT_CHAIN_PEM_FILE, CRL_PEM_FILE
 from remote_signer import RemoteSigner, RemoteSignerError
 from bambu import (
     getKnownFilaments,
@@ -85,36 +85,41 @@ def _build_signer() -> Optional[SignerProtocol]:
     printer that turns out to require signing explains itself when a write is
     attempted.
 
-    Signatures come from one of two sources: a local private key
-    (key_pem_file), or a bambu-signer service (signer_url) that signs with the
-    key embedded in Bambu Studio's networking plugin. Either way the chain and
-    CRL are needed locally, because they're what the app_cert_install bootstrap
-    registers, and without that registration the printer rejects signed
-    commands too. The leaf certificate is the first block of the chain, so it
-    isn't configured separately.
+    There are two mutually exclusive ways to sign:
+
+    - signer_service: a bambu-signer service signs each command, and also provides
+      the certificate chain and CRL that go with its key. Nothing else is
+      configured; a signing service is responsible for its own certificates.
+    - key_pem_file, cert_chain_pem_file and crl_pem_file, all together: sign
+      locally with your own key. The chain and CRL are what the
+      app_cert_install bootstrap registers, and without that registration the
+      printer rejects signed commands too. The leaf certificate is the first
+      block of the chain, so it isn't configured separately.
     """
-    configured = [
+    pem_files = [
         ("key_pem_file", KEY_PEM_FILE),
-        ("signer_url", SIGNER_URL),
         ("cert_chain_pem_file", CERT_CHAIN_PEM_FILE),
         ("crl_pem_file", CRL_PEM_FILE),
     ]
-    if not any(value for _, value in configured):
+    configured_files = [name for name, path in pem_files if path]
+
+    if SIGNER_SERVICE:
+        if configured_files:
+            raise RuntimeError(
+                "signer_service can't be combined with signing files; the signer "
+                "provides its own certificates. Remove "
+                f"{configured_files}, or remove signer_service to sign locally."
+            )
+        return _build_remote_signer()
+
+    if not configured_files:
         return None
 
-    if KEY_PEM_FILE and SIGNER_URL:
-        raise RuntimeError(
-            "Signing is configured with both key_pem_file and signer_url; "
-            "use only one of them."
-        )
-    missing = [name for name in ("cert_chain_pem_file", "crl_pem_file")
-               if not dict(configured)[name]]
-    if not (KEY_PEM_FILE or SIGNER_URL):
-        missing.insert(0, "key_pem_file or signer_url")
+    missing = [name for name, path in pem_files if not path]
     if missing:
         raise RuntimeError(
-            "Signing requires cert_chain_pem_file, crl_pem_file, and either "
-            f"key_pem_file or signer_url; missing: {missing}"
+            f"Signing with local files requires all three of key_pem_file, "
+            f"cert_chain_pem_file and crl_pem_file; missing: {missing}"
         )
 
     # Deliberately fatal: these were configured on purpose, so a path that
@@ -122,25 +127,14 @@ def _build_signer() -> Optional[SignerProtocol]:
     # surprise on the first write. The message names the file so it is fixable.
     try:
         chain_pem = load_pem(CERT_CHAIN_PEM_FILE)
+        key_pem = load_pem(KEY_PEM_FILE)
         crl_pem = load_pem(CRL_PEM_FILE)
-        key_pem = load_pem(KEY_PEM_FILE) if KEY_PEM_FILE else None
     except OSError as e:
         raise RuntimeError(
             f"Could not read a configured signing file: {e}. Paths are relative "
-            "to bambu-server/. Remove the signing fields to run without signing."
+            "to bambu-server/. Remove the three *_pem_file fields to run "
+            "without signing."
         ) from e
-
-    if SIGNER_URL:
-        signer = RemoteSigner(SIGNER_URL, cert_chain_pem=chain_pem, crl_pem=crl_pem)
-        # Not fatal: the signer is only needed for the first signed write, and
-        # in Docker it may still be warming up while this server starts.
-        problem = signer.check_health()
-        if problem:
-            print(f"[mqtt] Warning: bambu-signer at {SIGNER_URL} is not ready "
-                  f"yet ({problem}). Signed commands will fail until it is.")
-        else:
-            print(f"[mqtt] Using bambu-signer at {SIGNER_URL} for command signing")
-        return signer
 
     return MQTTSigner(
         cert_pem=extract_leaf_cert(chain_pem),
@@ -148,6 +142,35 @@ def _build_signer() -> Optional[SignerProtocol]:
         cert_chain_pem=chain_pem,
         crl_pem=crl_pem,
     )
+
+
+def _build_remote_signer() -> RemoteSigner:
+    """A signer backed by the bambu-signer service at signer_service.
+
+    Never fatal: the signer is only needed once a printer turns out to require
+    signing, and in Docker it may still be warming up while this server
+    starts. Its certificates are fetched now if it's ready, to surface
+    problems early, and otherwise on first use.
+    """
+    try:
+        signer = RemoteSigner(SIGNER_SERVICE)
+    except ValueError as e:
+        raise RuntimeError(f"Invalid signer_service: {e}") from None
+    problem = signer.check_health()
+    if problem is None:
+        try:
+            signer.load_certs()
+        except RemoteSignerError as e:
+            problem = str(e)
+    if problem:
+        print(f"[mqtt] Warning: bambu-signer is not ready yet: {problem}. "
+              "Signed commands will fail until it is. If it isn't running, "
+              "add COMPOSE_PROFILES=signing to bambu-server/.env and run "
+              "'docker compose up -d --build'.")
+    else:
+        print(f"[mqtt] Using bambu-signer at {signer.base_url} for command signing "
+              f"(certificate {signer.get_cert_id()})")
+    return signer
 
 
 _SIGNER = _build_signer()
@@ -375,8 +398,8 @@ def _gcode_state() -> dict:
 # Added to the library's message when a printer needs signing and nothing is
 # configured; the library deliberately doesn't know how this app is configured.
 SIGNING_CONFIG_HINT = (
-    "To sign commands, set cert_chain_pem_file and crl_pem_file, plus either "
-    "signer_url or key_pem_file, in configs/bambu_config.json."
+    "To sign commands, enable the bundled bambu-signer service by setting "
+    "signer_service in configs/bambu_config.json (see the README)."
 )
 
 

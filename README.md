@@ -155,54 +155,60 @@ Most users should turn on LAN + Developer mode and ignore this section.
 Bambu firmware released after roughly January 2025 (after the rollout of their "Authorization Control" changes) rejects unsigned state-changing commands unless the printer is in LAN + Developer mode (which disables all Bambu cloud features). Reading slot data still works, but writes are blocked. The server auto-detects whether the printer is in LAN+DEV mode; if it's not, and the required signing files are missing, it reports an error to the frontend.
 
 > [!CAUTION]
-> Supplying your own signing credentials requires key material from Bambu Studio that you must obtain yourself. Signing depends on protocol details that firmware updates may change. Proceed at your own risk.
+> Signing depends on protocol details that printer firmware updates may change. Proceed at your own risk.
 
 <details>
 <summary>Here be dragons (click to proceed)</summary>
 
-You need a certificate chain and CRL, plus a way to sign commands with the matching private key. There are two options for signing:
+There are two ways to sign commands. Use one, not both.
 
-- **bambu-signer** *(recommended)*: The [bambu-signer](https://github.com/Aptimex/bambu-signer) service has Bambu Studio's own networking plugin sign each command, so you never need to extract a private key. The included `docker-compose.yml` builds and runs it alongside the server automatically.
-- **Private key file**: You provide the private key yourself, and the server signs commands directly.
+#### Option 1: bambu-signer service *(recommended)*
 
-**Files needed:**
+The [bambu-signer](https://github.com/Aptimex/bambu-signer) service uses Bambu Studio's own networking plugin sign each command, so you never need to obtain a private key. It also grabs the certificate chain and CRL that go with its key, so there are no files to find or download. The included `docker-compose.yml` can build and run it alongside the server.
+
+1. Create `bambu-server/.env` containing this line, which enables the signer in Docker Compose:
+```text
+COMPOSE_PROFILES=signing
+```
+
+2. Add this line to the top level of `bambu-server/configs/bambu_config.json`:
+```json
+"signer_service": "http://bambu-signer-qrs:8253",
+```
+
+3. Run `sudo docker compose up -d --build` from `bambu-server/` (stop it first if it's already running).
+
+The signer takes a few seconds to warm up after starting. If the server starts first it logs a warning, and filament changes will fail with an explanation until the signer is ready. For simplicity, `signer_service` can't be combined with any of the files from option 2.
+
+#### Option 2: Bring your own key *(advanced)*
+
+You provide the private key, its certificate chain, and a CRL, and the server signs commands directly.
 
 | File | Contents |
 |---|---|
+| `key.pem` | The private key that signs each command |
 | `chain.pem` | The full certificate chain: leaf + intermediate + root. The leaf is extracted from it automatically, so it isn't configured separately. |
 | `crl.pem` | Any signed certificate revocation list. Expired ones work fine. |
-| `key.pem` | *(Private key option only)* The private key that signs each command |
 
-The contents of all these files must come from Bambu, there is currently no way to generate and use your own. The chain must contain the certificate for whichever key is doing the signing.
+The contents of all these files must come from Bambu, there is currently no way to generate and use your own. The chain must contain the certificate for your key. See the https://github.com/Bambuzled/BambuKeySaver project for obtaining these.
 
-For bambu-signer, run `./fetch-certs.sh` from inside `bambu-server/configs/signing/` (requires `curl` and `jq`). It downloads the `chain` and `crl` for the signer's default plugin into `chain.pem` and `crl.pem` in the current directory, as described in the [Bootstrapping section](https://github.com/Aptimex/bambu-signer#bootstrapping) of its README. The server refuses to send a command if the signer's certificate doesn't match `chain.pem`.
+1. Put the three files in `bambu-server/configs/signing/`. That folder already exists and gets mounted into the container.
+2. Point the top-level config keys at them:
+```json
+"key_pem_file": "configs/signing/key.pem",
+"cert_chain_pem_file": "configs/signing/chain.pem",
+"crl_pem_file": "configs/signing/crl.pem",
+```
 
-For the private key option, see the https://github.com/Bambuzled/BambuKeySaver project.
+All three are required together. The server refuses to start if only some are set, or if one of the paths can't be read.
 
-**Setup:**
+#### Either option
 
-1. Put the files in `bambu-server/configs/signing/`. That folder already exists and gets mounted into the container.
-2. Point the top-level config keys at them. With bambu-signer (using the hostname from the included `docker-compose.yml`):
+One certificate covers every printer in the config that the server detects requires signing.
 
-   ```json
-   "signer_url": "http://bambu-signer-qrs:8253/sign",
-   "cert_chain_pem_file": "configs/signing/chain.pem",
-   "crl_pem_file": "configs/signing/crl.pem",
-   ```
+Older printers can only maintain one active trusted certificate at a time, and may delay/block new operations for up to 30s while processing the cert being used. For best results use the cert from the Bambu Studio version that you use the most; otherwise the server may temporarily lose its ability to send filament-change commands whenever your Bambu Studio connects to the printer, and that delay for switching certs will be hit frequently.
 
-   Or with a private key file:
-
-   ```json
-   "key_pem_file": "configs/signing/key.pem",
-   "cert_chain_pem_file": "configs/signing/chain.pem",
-   "crl_pem_file": "configs/signing/crl.pem",
-   ```
-
-The chain, the CRL, and one signing source are required together. The server refuses to start if only some are set, if both `key_pem_file` and `signer_url` are set, or if one of the paths can't be read. An unreachable signer URL is only a warning at startup, since it can take up to a minute to warm up; signed commands fail with an explanation until it's ready. One certificate set covers every printer in the config that the server detects requires signing.
-
-Older printers can only maintain one active trusted certificate at a time, and may delay new operations for up to 30s while processing the cert being used. For best results use the cert from the Bambu Studio version that you use the most; otherwise the server may temporarily lose its ability to send filament-change commands whenever Bambu Studio connects to the printer, and that delay for switching certs will be hit frequently.
-
-I welcome bug reports related to this experimental signing functionality, but won't provide any support for the process of obtaining the required files.
+I welcome bug reports related to this experimental signing functionality, but won't provide any support for the process of obtaining the required files. This feature also may stop working without warning in the future due to changes Bambu could make (such as forced firmware updates), so just stick with Developer mode if reliability of this project is a primary concern.
 
 </details>
 

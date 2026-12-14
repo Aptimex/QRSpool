@@ -10,7 +10,7 @@ AUTH_USER = ""
 AUTH_PASS = ""
 INACTIVITY_TIMEOUT = 5 * 60
 KEY_PEM_FILE: str = None
-SIGNER_URL: str = None
+SIGNER_SERVICE: str = None
 CERT_CHAIN_PEM_FILE: str = None
 CRL_PEM_FILE: str = None
 
@@ -27,7 +27,7 @@ AUTH_USER = _cfg.get("auth_user", "")
 AUTH_PASS = _cfg.get("auth_pass", "")
 INACTIVITY_TIMEOUT = _cfg.get("inactivity_timeout", 5 * 60)
 KEY_PEM_FILE = _cfg.get("key_pem_file")
-SIGNER_URL = _cfg.get("signer_url")
+SIGNER_SERVICE = _cfg.get("signer_service")
 CERT_CHAIN_PEM_FILE = _cfg.get("cert_chain_pem_file")
 CRL_PEM_FILE = _cfg.get("crl_pem_file")
 print(f"Loaded JSON config: {len(PRINTERS)} printer(s)")
@@ -50,7 +50,7 @@ TOP_LEVEL_KEYS = frozenset({
     "auth_pass",
     "inactivity_timeout",
     "key_pem_file",
-    "signer_url",
+    "signer_service",
     "cert_chain_pem_file",
     "crl_pem_file",
 })
@@ -105,8 +105,8 @@ def _normalize_printer(printer: dict) -> dict:
     There is deliberately no signing setting. Whether a printer rejects
     unsigned commands is detected at connect time, in one round trip, and a
     certificate is registered only for the printers that need one. Supplying
-    the signing settings at the top level of the config (cert_chain_pem_file
-    and crl_pem_file, plus either key_pem_file or signer_url) is all that is
+    the signing settings at the top level of the config (signer_service, or
+    all of key_pem_file, cert_chain_pem_file and crl_pem_file) is all that is
     ever needed, and the majority of setups need nothing at all.
 
     overwrite_auto_filament controls whether setFilament may write over a slot
