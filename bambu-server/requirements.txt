@@ -1,5 +1,5 @@
 # Custom library backend ("backend": "custom", the default).
-bambu-mqtt-comms==0.1.2
+bambu-mqtt-comms==0.1.3
 bambu-mqtt-generator==0.1.0
 
 # bambu.py backend ("backend": "bambulabs_api").
