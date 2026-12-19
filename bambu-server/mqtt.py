@@ -15,6 +15,7 @@ interchangeably.
 """
 
 import threading
+import time
 from typing import Optional
 
 from bambu_mqtt_comms import BambuMQTTClient, PrinterConfig
@@ -65,6 +66,11 @@ STATUS_TIMEOUT = 20.0
 # after which every read fails until the connection is rebuilt.
 STATUS_MAX_AGE = 5.0
 COMMAND_TIMEOUT = 15.0
+
+# How long bambu-signer gets to come up before its absence is reported as a problem. 
+SIGNER_STARTUP_GRACE = 15.0
+# Time between signer readiness checks on startup
+SIGNER_POLL_INTERVAL = 5.0
 
 _CONFIG = load_config()
 
@@ -148,29 +154,43 @@ def _build_remote_signer() -> RemoteSigner:
     """A signer backed by the bambu-signer service at signer_service.
 
     Never fatal: the signer is only needed once a printer turns out to require
-    signing, and in Docker it may still be warming up while this server
-    starts. Its certificates are fetched now if it's ready, to surface
-    problems early, and otherwise on first use.
+    signing, and in Docker it is usually still warming up while this server
+    starts. Its readiness is checked in the background so startup isn't held
+    up; certificates are otherwise fetched on first use.
     """
     try:
         signer = RemoteSigner(SIGNER_SERVICE)
     except ValueError as e:
         raise RuntimeError(f"Invalid signer_service: {e}") from None
-    problem = signer.check_health()
-    if problem is None:
-        try:
-            signer.load_certs()
-        except RemoteSignerError as e:
-            problem = str(e)
-    if problem:
-        print(f"[mqtt] Warning: bambu-signer is not ready yet: {problem}. "
-              "Signed commands will fail until it is. If it isn't running, "
-              "add COMPOSE_PROFILES=signing to bambu-server/.env and run "
-              "'docker compose up -d --build'.")
-    else:
-        print(f"[mqtt] Using bambu-signer at {signer.base_url} for command signing "
-              f"(certificate {signer.get_cert_id()})")
+    threading.Thread(target=_await_signer, args=(signer,),
+                     name="signer-warmup", daemon=True).start()
     return signer
+
+
+def _await_signer(signer: RemoteSigner) -> None:
+    """Report the signer's state once it is up, or why it isn't after the grace period.
+
+    A single check at startup can't tell "still starting" from "broken", so
+    poll for a while and only warn if it never becomes ready.
+    """
+    deadline = time.monotonic() + SIGNER_STARTUP_GRACE
+    while True:
+        problem = signer.check_health()
+        if problem is None:
+            try:
+                signer.load_certs()
+                print(f"[mqtt] Using bambu-signer at {signer.base_url} for command signing "
+                      f"(certificate {signer.get_cert_id()})")
+                return
+            except RemoteSignerError as e:
+                problem = str(e)
+        if time.monotonic() >= deadline:
+            print(f"[mqtt] Warning: bambu-signer is not ready after "
+                  f"{SIGNER_STARTUP_GRACE:.0f}s: {problem}. Signed commands will fail "
+                  "until it is. If it isn't running, add COMPOSE_PROFILES=signing to "
+                  "bambu-server/.env and run 'docker compose up -d --build'.")
+            return
+        time.sleep(min(SIGNER_POLL_INTERVAL, max(0.0, deadline - time.monotonic())))
 
 
 _SIGNER = _build_signer()
